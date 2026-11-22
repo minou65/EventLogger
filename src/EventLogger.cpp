@@ -3,10 +3,13 @@
 #include "EventLogger.h"
 #include <stdarg.h>
 #include <time.h>
+#include <memory>
+#include <new>
 #if defined(ESP32) && EVENTLOGGER_USE_PSRAM
 #include <esp32-hal-psram.h>
+#endif
+#if defined(ESP32) && (EVENTLOGGER_USE_PSRAM || EVENTLOGGER_HAS_ASYNC_WEB)
 #include <esp_heap_caps.h>
-#include <new>
 #endif
 
 // Global instance
@@ -597,34 +600,95 @@ bool EventLogger::beginWeb(AsyncWebServer* server, const String& basePath) {
 void EventLogger::setupWebRoutes() {
     // 1) Register specific endpoints first
     _webServer->on(_webHistoryPath.c_str(), HTTP_GET, [this](AsyncWebServerRequest* request) {
-        String json_;
         portENTER_CRITICAL(&_bufferMux);
-        Event* buffer_ = _buffer;
         size_t count_ = _count;
-        size_t head_ = _head;
         portEXIT_CRITICAL(&_bufferMux);
 
-        json_.reserve(count_ * 48 + 8);
-
-        json_ += "[";
-
-        if (buffer_ != nullptr && count_ > 0) {
-            size_t start_ = (count_ < EVENT_BUFFER_SIZE) ? 0 : head_;
-
-            for (size_t i_ = 0; i_ < count_; i_++) {
-                if (i_ > 0) {
-                    json_ += ",";
-                }
-
-                size_t index_ = (start_ + i_) % EVENT_BUFFER_SIZE;
-                json_ += "\"";
-                json_ += escapeJson(formatEvent(buffer_[index_]));
-                json_ += "\"";
-            }
+        if (count_ == 0) {
+            request->send(200, "application/json; charset=UTF-8", "[]");
+            return;
         }
 
-        json_ += "]";
-        request->send(200, "application/json; charset=UTF-8", json_);
+        Event* snapshot_ = nullptr;
+#if defined(ESP32)
+#if EVENTLOGGER_USE_PSRAM
+        if (psramFound()) {
+            snapshot_ = static_cast<Event*>(
+                heap_caps_malloc(count_ * sizeof(Event), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        }
+#endif
+        if (snapshot_ == nullptr) {
+            snapshot_ = static_cast<Event*>(
+                heap_caps_malloc(count_ * sizeof(Event), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        }
+#else
+        snapshot_ = static_cast<Event*>(malloc(count_ * sizeof(Event)));
+#endif
+        if (snapshot_ == nullptr) {
+            log("Failed to allocate event history snapshot", Status::ERROR);
+            request->send(503, "text/plain", "Unable to allocate event history");
+            return;
+        }
+
+        for (size_t i_ = 0; i_ < count_; ++i_) {
+            new (&snapshot_[i_]) Event();
+        }
+
+        // Copy under the buffer lock, then format outside it as the response is sent.
+        portENTER_CRITICAL(&_bufferMux);
+        count_ = count_ < _count ? count_ : _count;
+        if (_buffer == nullptr) count_ = 0;
+        const size_t start_ = (_head + EVENT_BUFFER_SIZE - count_) % EVENT_BUFFER_SIZE;
+        for (size_t i_ = 0; i_ < count_; ++i_) {
+            snapshot_[i_] = _buffer[(start_ + i_) % EVENT_BUFFER_SIZE];
+        }
+        portEXIT_CRITICAL(&_bufferMux);
+
+        struct HistoryResponseState {
+            std::shared_ptr<Event> events;
+            size_t count = 0;
+            size_t next = 0;
+            String pending = "[";
+            size_t offset = 0;
+            bool done = false;
+        };
+
+        auto state_ = std::make_shared<HistoryResponseState>();
+        state_->events = std::shared_ptr<Event>(snapshot_, [](Event* events) {
+#if defined(ESP32)
+            heap_caps_free(events);
+#else
+            free(events);
+#endif
+        });
+        state_->count = count_;
+
+        auto* response_ = request->beginChunkedResponse("application/json; charset=UTF-8",
+            [this, state_](uint8_t* buffer, size_t maxLength, size_t) -> size_t {
+                size_t written_ = 0;
+                while (written_ < maxLength) {
+                    if (state_->offset == state_->pending.length()) {
+                        if (state_->done) break;
+                        if (state_->next < state_->count) {
+                            state_->pending = state_->next == 0 ? "\"" : ",\"";
+                            state_->pending += escapeJson(formatEvent(state_->events.get()[state_->next++]));
+                            state_->pending += "\"";
+                        } else {
+                            state_->pending = "]";
+                            state_->done = true;
+                        }
+                        state_->offset = 0;
+                    }
+                    const size_t remaining_ = state_->pending.length() - state_->offset;
+                    const size_t available_ = maxLength - written_;
+                    const size_t length_ = remaining_ < available_ ? remaining_ : available_;
+                    memcpy(buffer + written_, state_->pending.c_str() + state_->offset, length_);
+                    state_->offset += length_;
+                    written_ += length_;
+                }
+                return written_;
+            });
+        request->send(response_);
     });
 
     _webServer->on(

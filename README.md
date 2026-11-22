@@ -102,6 +102,13 @@ By default, the console is served at `/events`. The `basePath` argument can chan
 | `/events/stream` | GET | Server-sent event stream for new log entries and web output |
 | `/events/command` | POST | Sends the request body (or a `cmd` parameter) to the command callback |
 
+History responses use a per-request snapshot and chunked JSON output instead
+of assembling the entire JSON array in memory. On ESP32, snapshots prefer
+PSRAM when enabled and available, with an internal-RAM fallback. No PSRAM is
+required. Snapshots are released when the response is destroyed, including
+after a disconnection. If snapshot allocation fails, the request returns
+HTTP 503 and an error is logged.
+
 The command callback runs synchronously. Incoming commands are trimmed and also recorded as `WebCommand: ...`. A command request returns HTTP 200 when a callback is registered and invoked, otherwise HTTP 400. `webPrint()` and `webPrintln()` each send one text entry to connected browser clients; neither adds it to the event buffer. `webClientCount()` reports the number of connected stream clients.
 
 ## API
