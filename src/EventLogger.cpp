@@ -5,6 +5,10 @@
 #include <time.h>
 #include <memory>
 #include <new>
+#include <utility>
+#if defined(ESP32)
+#include <FS.h>
+#endif
 #if defined(ESP32) && EVENTLOGGER_USE_PSRAM
 #include <esp32-hal-psram.h>
 #endif
@@ -29,6 +33,13 @@ EventLogger::EventLogger()
     , _sequenceNumber(0)
     , _bufferAllocationErrorReported(false)
     , _enabledStatusMask(0x3F)
+#if defined(ESP32)
+    , _persistenceMutex(nullptr)
+    , _persistenceFs(nullptr)
+    , _persistenceMaxSize(0)
+    , _persistenceArchiveCount(0)
+    , _persistenceErrorCount(0)
+#endif
     , _liveCallback(nullptr)
     , _commandCallback(nullptr)
 #if EVENTLOGGER_HAS_ASYNC_WEB
@@ -44,6 +55,11 @@ EventLogger::EventLogger()
 }
 
 EventLogger::~EventLogger() {
+#if defined(ESP32)
+    if (_persistenceMutex != nullptr) {
+        vSemaphoreDelete(_persistenceMutex);
+    }
+#endif
 #if defined(ESP32) && EVENTLOGGER_USE_PSRAM
     if (_bufferUsesHeap) {
         heap_caps_free(_buffer);
@@ -159,20 +175,24 @@ void EventLogger::logWithTag(const char* tag, const String& message, Status stat
     time_t now_;
     time(&now_);
 
-    // Assign one monotonically increasing sequence number to each logged event.
-    uint32_t sequence_;
+#if defined(ESP32)
+    portENTER_CRITICAL(&_bufferMux);
+    SemaphoreHandle_t persistenceMutex_ = _persistenceMutex;
+    portEXIT_CRITICAL(&_bufferMux);
+    if (persistenceMutex_ != nullptr) {
+        xSemaphoreTake(persistenceMutex_, portMAX_DELAY);
+    }
+#endif
+
+    Event event_(timestamp_, now_, message, status, indent, tag);
+
+    // Assign the sequence number and store the event in the same order.
     portENTER_CRITICAL(&_bufferMux);
     _sequenceNumber++;
     if (_sequenceNumber == 0) {
         _sequenceNumber = 1;
     }
-    sequence_ = _sequenceNumber;
-    portEXIT_CRITICAL(&_bufferMux);
-
-    Event event_(timestamp_, now_, message, status, indent, tag, sequence_);
-
-    // First store in buffer
-    portENTER_CRITICAL(&_bufferMux);
+    event_.sequence = _sequenceNumber;
     if (_buffer != nullptr) {
         _buffer[_head] = event_;
         _head = (_head + 1) % EVENT_BUFFER_SIZE;
@@ -185,6 +205,20 @@ void EventLogger::logWithTag(const char* tag, const String& message, Status stat
         _lostEventCount++;
     }
     portEXIT_CRITICAL(&_bufferMux);
+
+#if defined(ESP32)
+    bool persistenceFailed_ = false;
+    if (persistenceMutex_ != nullptr) {
+        if (_persistenceFs != nullptr && !persistEvent(event_)) {
+            ++_persistenceErrorCount;
+            persistenceFailed_ = true;
+        }
+        xSemaphoreGive(persistenceMutex_);
+    }
+    if (persistenceFailed_ && Serial) {
+        Serial.println("EventLogger: failed to persist event");
+    }
+#endif
 
     // Optional serial output
     if (Serial) {
@@ -350,6 +384,129 @@ uint32_t EventLogger::getSequenceNumber() const {
     portEXIT_CRITICAL(&_bufferMux);
     return sequenceNumber_;
 }
+
+#if defined(ESP32)
+bool EventLogger::enablePersistence(fs::FS& filesystem, const char* filename,
+                                    size_t maxSize, uint16_t archiveCount) {
+    if (filename == nullptr || filename[0] != '/' || filename[1] == '\0' ||
+        maxSize == 0 || archiveCount == 0) {
+        return false;
+    }
+    String filename_(filename);
+    if (filename_.length() != strlen(filename)) {
+        return false;
+    }
+
+    portENTER_CRITICAL(&_bufferMux);
+    SemaphoreHandle_t mutex_ = _persistenceMutex;
+    portEXIT_CRITICAL(&_bufferMux);
+    if (mutex_ == nullptr) {
+        SemaphoreHandle_t candidate_ = xSemaphoreCreateMutex();
+        portENTER_CRITICAL(&_bufferMux);
+        if (_persistenceMutex == nullptr && candidate_ != nullptr) {
+            _persistenceMutex = candidate_;
+            candidate_ = nullptr;
+        }
+        mutex_ = _persistenceMutex;
+        portEXIT_CRITICAL(&_bufferMux);
+        if (candidate_ != nullptr) {
+            vSemaphoreDelete(candidate_);
+        }
+    }
+    if (mutex_ == nullptr) {
+        return false;
+    }
+
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    File file_ = filesystem.open(filename, FILE_APPEND);
+    if (!file_ || file_.isDirectory()) {
+        xSemaphoreGive(mutex_);
+        return false;
+    }
+    file_.close();
+    _persistenceFilename = std::move(filename_);
+    _persistenceMaxSize = maxSize;
+    _persistenceArchiveCount = archiveCount;
+    _persistenceFs = &filesystem;
+    xSemaphoreGive(mutex_);
+    return true;
+}
+
+void EventLogger::disablePersistence() {
+    portENTER_CRITICAL(&_bufferMux);
+    SemaphoreHandle_t mutex_ = _persistenceMutex;
+    portEXIT_CRITICAL(&_bufferMux);
+    if (mutex_ != nullptr) {
+        xSemaphoreTake(mutex_, portMAX_DELAY);
+        _persistenceFs = nullptr;
+        xSemaphoreGive(mutex_);
+    }
+}
+
+uint32_t EventLogger::getPersistenceErrorCount() const {
+    portENTER_CRITICAL(&_bufferMux);
+    SemaphoreHandle_t mutex_ = _persistenceMutex;
+    portEXIT_CRITICAL(&_bufferMux);
+    if (mutex_ == nullptr) {
+        return 0;
+    }
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    uint32_t count_ = _persistenceErrorCount;
+    xSemaphoreGive(mutex_);
+    return count_;
+}
+
+String EventLogger::archiveFilename(uint16_t index) const {
+    String filename_ = _persistenceFilename + ".old";
+    if (index > 1) {
+        filename_ += ".";
+        filename_ += String(index - 1);
+    }
+    return filename_;
+}
+
+bool EventLogger::persistEvent(const Event& event) {
+    String line_ = formatEvent(event);
+    line_ += '\n';
+    const size_t length_ = line_.length();
+    if (length_ > _persistenceMaxSize) {
+        return false;
+    }
+
+    File file_ = _persistenceFs->open(_persistenceFilename, FILE_APPEND);
+    if (!file_ || file_.isDirectory()) {
+        return false;
+    }
+    const size_t currentSize_ = file_.size();
+
+    if (currentSize_ > _persistenceMaxSize - length_) {
+        file_.close();
+        for (uint16_t index_ = _persistenceArchiveCount; index_ > 1; --index_) {
+            String source_ = archiveFilename(index_ - 1);
+            if (_persistenceFs->exists(source_)) {
+                String destination_ = archiveFilename(index_);
+                if ((_persistenceFs->exists(destination_) && !_persistenceFs->remove(destination_)) ||
+                    !_persistenceFs->rename(source_, destination_)) {
+                    return false;
+                }
+            }
+        }
+        String archive_ = archiveFilename(1);
+        if ((_persistenceFs->exists(archive_) && !_persistenceFs->remove(archive_)) ||
+            !_persistenceFs->rename(_persistenceFilename, archive_)) {
+            return false;
+        }
+        file_ = _persistenceFs->open(_persistenceFilename, FILE_APPEND);
+        if (!file_ || file_.isDirectory()) {
+            return false;
+        }
+    }
+
+    size_t written_ = file_.write(reinterpret_cast<const uint8_t*>(line_.c_str()), length_);
+    file_.close();
+    return written_ == length_;
+}
+#endif
 
 String EventLogger::formatEvent(const Event& event) const {
     char sequence_[16];

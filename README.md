@@ -10,6 +10,7 @@ A lightweight event logger for Arduino projects. `EventLogger` stores recent eve
 - Monotonically increasing sequence numbers for every stored event
 - Millisecond timestamps based on `millis()`
 - Optional real-time timestamps from the system clock
+- Optional ESP32 filesystem-backed persistent event logs with rotation
 - `printf`-style formatted logging
 - Optional live callback for WebSerial or other integrations
 - Optional ESP32 web console with event history, live updates, and incoming commands
@@ -55,6 +56,61 @@ void loop() {
 ```
 
 Calls to `log()` and `logf()` with enabled statuses are written to `Serial` and added to the buffer. When the buffer is full, the oldest event is overwritten.
+
+## Persistent event logs (ESP32)
+
+Persistence is disabled by default. Mount a filesystem first and keep it alive
+until persistence is disabled or the logger is destroyed:
+
+```cpp
+#include <LittleFS.h>
+#include <EventLogger.h>
+
+void setup() {
+    Serial.begin(115200);
+    if (!LittleFS.begin()) {
+        Serial.println("LittleFS mount failed");
+        return;
+    }
+    // Keep an active file of at most 100 KiB and three older files.
+    if (!eventLogger.enablePersistence(LittleFS, "/eventlog.txt", 100 * 1024, 3)) {
+        Serial.println("Event log persistence unavailable");
+    }
+}
+```
+
+`enablePersistence(fs::FS& filesystem, const char* filename, size_t maxSize =
+100 * 1024, uint16_t archiveCount = 1)` accepts a mounted ESP32 filesystem,
+including LittleFS, SPIFFS, SD, or SD_MMC. It returns `false` for invalid
+arguments, mutex allocation failure, or if the file cannot be opened. The path
+must be absolute, and both the maximum size and archive count must be nonzero.
+The filesystem must support append, remove, and rename. Parent directories must
+already exist. The library never mounts or formats the filesystem. Configure
+persistence before starting tasks that log concurrently.
+
+Each enabled `log()` event is appended as a formatted text line. At the size
+limit the active file becomes `eventlog.txt.old`; with multiple archives,
+`.old.1`, `.old.2`, and so on contain progressively older files. At the next
+rotation the oldest configured archive is deleted. Each file is bounded by
+`maxSize`, including newline characters. An entry larger than the limit is not
+written and is reported as an error. Existing archives outside the configured
+range are not removed automatically when changing the archive count or path.
+
+Files are opened and closed for each entry, rather than held open, so there is
+no application-level buffer requiring a separate flush. The filesystem API does
+not report close/flush errors or guarantee survival of sudden power loss.
+Rotation involves multiple filesystem operations and is not atomic across a
+reset. Writes are synchronous and can block logging; frequent writes can wear
+flash. Do not log from an interrupt. Other code accessing the same files must
+coordinate separately with the logger.
+
+`getPersistenceErrorCount()` reports append and rotation failures since logger
+construction; failures are also reported on `Serial` when available. A partial
+write may leave a partial line. `disablePersistence()` stops file writes.
+`clear()` only clears the RAM buffer; it does not delete persistent files.
+Events logged before enabling persistence and web-only `webPrint*()` output are
+not persisted. Event sequence numbers restart when the logger is constructed,
+including after a device reset.
 
 ## ESP32 web console
 
@@ -301,7 +357,8 @@ Define `EVENT_BUFFER_SIZE` before including the header to change the default buf
 
 On ESP32, the event buffer uses PSRAM when `EVENTLOGGER_USE_PSRAM` is enabled (the default) and PSRAM is available. If PSRAM is unavailable or allocation fails, the logger falls back to internal RAM. Define `EVENTLOGGER_USE_PSRAM` as `0` before including the header to retain a statically allocated internal-RAM buffer. On other platforms, the buffer remains statically allocated.
 
-When PSRAM storage is enabled, `EventLogger` instances are non-copyable because each instance owns its allocated buffer.
+On ESP32, `EventLogger` instances are non-copyable because they own buffer and
+persistence synchronization resources.
 
 The library also uses `std::vector` and `std::function`; make sure your target platform and toolchain provide the required C++ standard library support.
 

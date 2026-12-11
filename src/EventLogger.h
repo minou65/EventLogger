@@ -11,6 +11,11 @@
 #include <functional>
 #include <time.h>
 
+#if defined(ESP32)
+#include <freertos/semphr.h>
+namespace fs { class FS; }
+#endif
+
 // Configurable buffer size - can be overridden by user
 #ifndef EVENT_BUFFER_SIZE
 #define EVENT_BUFFER_SIZE 100  // Default: Number of events in ring buffer
@@ -90,7 +95,7 @@ public:
     EventLogger();
     ~EventLogger();
 
-#if defined(ESP32) && EVENTLOGGER_USE_PSRAM
+#if defined(ESP32)
     EventLogger(const EventLogger&) = delete;
     EventLogger& operator=(const EventLogger&) = delete;
 #endif
@@ -133,6 +138,14 @@ public:
     // Sequence number assigned to the most recently logged event
     uint32_t getSequenceNumber() const;
 
+#if defined(ESP32)
+    // The caller must mount the filesystem and keep it alive while enabled.
+    bool enablePersistence(fs::FS& filesystem, const char* filename,
+                           size_t maxSize = 100 * 1024, uint16_t archiveCount = 1);
+    void disablePersistence();
+    uint32_t getPersistenceErrorCount() const;
+#endif
+
     // Formatted output of an event
     String formatEvent(const Event& event) const;
 
@@ -170,6 +183,18 @@ private:
     bool _bufferAllocationErrorReported;
     uint8_t _enabledStatusMask;
     mutable portMUX_TYPE _bufferMux = portMUX_INITIALIZER_UNLOCKED;
+
+#if defined(ESP32)
+    SemaphoreHandle_t _persistenceMutex;
+    fs::FS* _persistenceFs;
+    String _persistenceFilename;
+    size_t _persistenceMaxSize;
+    uint16_t _persistenceArchiveCount;
+    uint32_t _persistenceErrorCount;
+
+    String archiveFilename(uint16_t index) const;
+    bool persistEvent(const Event& event);
+#endif
 
     std::function<void(const Event&)> _liveCallback;
     std::function<void(const String&)> _commandCallback;
