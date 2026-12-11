@@ -7,6 +7,7 @@ A lightweight event logger for Arduino projects. `EventLogger` stores recent eve
 - Fixed-size ring buffer with configurable capacity
 - Optional ESP32 PSRAM-backed event storage with internal-RAM fallback
 - Events returned in chronological order, oldest first
+- Monotonically increasing sequence numbers for every stored event
 - Millisecond timestamps based on `millis()`
 - Optional real-time timestamps from the system clock
 - `printf`-style formatted logging
@@ -102,6 +103,9 @@ By default, the console is served at `/events`. The `basePath` argument can chan
 | `/events/stream` | GET | Server-sent event stream for new log entries and web output |
 | `/events/command` | POST | Sends the request body (or a `cmd` parameter) to the command callback |
 
+The console shows event sequence numbers in a separate `Nr.` column. Web-only
+output has no sequence number because it is not stored as an event.
+
 History responses use a per-request snapshot and chunked JSON output instead
 of assembling the entire JSON array in memory. On ESP32, snapshots prefer
 PSRAM when enabled and available, with an internal-RAM fallback. No PSRAM is
@@ -189,9 +193,13 @@ std::vector<EventLogger::Event> getEvents() const;
 size_t count() const;
 uint32_t getLostEventCount() const;
 void clear();
+uint32_t getSequenceNumber() const;
 ```
 
 `getEvents()` returns a copy of the stored events ordered from oldest to newest.
+`getSequenceNumber()` returns the sequence number of the most recently logged event.
+It continues to increase across `clear()` calls. Sequence numbers wrap from
+`UINT32_MAX` to `1`.
 `getLostEventCount()` reports how many events were overwritten because the
 buffer was full or could not be allocated since construction or the last call
 to `clear()`. Calling `clear()` resets both the buffer and this counter.
@@ -200,6 +208,7 @@ Each event contains:
 
 ```cpp
 struct Event {
+    uint32_t sequence;
     unsigned long timestamp;
     time_t realTime;
     Status status;
@@ -279,6 +288,7 @@ String formatEvent(const EventLogger::Event& event) const;
 ```
 
 If the system clock contains a valid time after 2020, the output uses local time in the format `YYYY-MM-DD HH:MM:SS`. Otherwise it uses elapsed time in the format `[HH:MM:SS]`.
+Formatted events start with a sequence number such as `#1234`.
 
 ## Configuration
 

@@ -26,6 +26,7 @@ EventLogger::EventLogger()
     , _head(0)
     , _count(0)
     , _lostEventCount(0)
+    , _sequenceNumber(0)
     , _bufferAllocationErrorReported(false)
     , _enabledStatusMask(0x3F)
     , _liveCallback(nullptr)
@@ -158,7 +159,17 @@ void EventLogger::logWithTag(const char* tag, const String& message, Status stat
     time_t now_;
     time(&now_);
 
-    Event event_(timestamp_, now_, message, status, indent, tag);
+    // Assign one monotonically increasing sequence number to each logged event.
+    uint32_t sequence_;
+    portENTER_CRITICAL(&_bufferMux);
+    _sequenceNumber++;
+    if (_sequenceNumber == 0) {
+        _sequenceNumber = 1;
+    }
+    sequence_ = _sequenceNumber;
+    portEXIT_CRITICAL(&_bufferMux);
+
+    Event event_(timestamp_, now_, message, status, indent, tag, sequence_);
 
     // First store in buffer
     portENTER_CRITICAL(&_bufferMux);
@@ -177,17 +188,7 @@ void EventLogger::logWithTag(const char* tag, const String& message, Status stat
 
     // Optional serial output
     if (Serial) {
-        Serial.print(formatTimestamp(timestamp_, now_));
-        Serial.print(" ");
-        Serial.print(formatStatusTag(status));
-        Serial.print(" ");
-        if (event_.tag[0] != '\0') {
-            Serial.print("[");
-            Serial.print(event_.tag);
-            Serial.print("] ");
-        }
-        Serial.print(indentToSpaces(indent));
-        Serial.println(message);
+        Serial.println(formatEvent(event_));
     }
 
     if (_liveCallback) {
@@ -343,8 +344,17 @@ uint32_t EventLogger::getLostEventCount() const {
     return lostEventCount_;
 }
 
+uint32_t EventLogger::getSequenceNumber() const {
+    portENTER_CRITICAL(&_bufferMux);
+    uint32_t sequenceNumber_ = _sequenceNumber;
+    portEXIT_CRITICAL(&_bufferMux);
+    return sequenceNumber_;
+}
+
 String EventLogger::formatEvent(const Event& event) const {
-    String line_ = formatTimestamp(event.timestamp, event.realTime) + " " + formatStatusTag(event.status) + " ";
+    char sequence_[16];
+    snprintf(sequence_, sizeof(sequence_), "#%lu", static_cast<unsigned long>(event.sequence));
+    String line_ = String(sequence_) + " " + formatTimestamp(event.timestamp, event.realTime) + " " + formatStatusTag(event.status) + " ";
     if (event.tag[0] != '\0') {
         line_ += "[";
         line_ += event.tag;
@@ -804,6 +814,7 @@ button:hover { background: #2458b8; }
   z-index: 900;
 }
 
+.col-sequence { width: 90px; white-space: nowrap; }
 .col-ts { width: 190px; white-space: nowrap; }
 .col-status { width: 80px; white-space: nowrap; }
 .col-tag { width: 140px; white-space: nowrap; }
@@ -842,6 +853,7 @@ tr.status-verbose td.col-status { color: #6b7280; }
   <table id="logTable">
     <thead>
       <tr>
+        <th class="col-sequence">Nr.</th>
         <th class="col-ts">Timestamp</th>
         <th class="col-status">Status</th>
         <th class="col-tag">Tag</th>
@@ -964,13 +976,17 @@ tagFilter.addEventListener('change', () => {
   updateEventVisibility();
 });
 
-function appendRow(ts, status, tag, message, rowClass) {
+function appendRow(sequence, ts, status, tag, message, rowClass) {
   const wasNearBottom = isNearBottom();
 
   const tr = document.createElement('tr');
   if (rowClass) {
     tr.className = rowClass;
   }
+
+  const tdSequence = document.createElement('td');
+  tdSequence.className = 'col-sequence';
+  tdSequence.textContent = sequence || '';
 
   const tdTs = document.createElement('td');
   tdTs.className = 'col-ts';
@@ -994,6 +1010,7 @@ function appendRow(ts, status, tag, message, rowClass) {
   tdMsg.className = 'col-msg';
   tdMsg.textContent = message || '';
 
+  tr.appendChild(tdSequence);
   tr.appendChild(tdTs);
   tr.appendChild(tdStatus);
   tr.appendChild(tdTag);
@@ -1007,12 +1024,13 @@ function appendRow(ts, status, tag, message, rowClass) {
 }
 
 function parseAndAddLine(line) {
-  const m = line.match(/^\[(.*?)\]\s\[([A-Z ]{5})\](?:\s\[([^\]]*)\])?\s(.*)$/);
+  const m = line.match(/^(?:#(\d+)\s)?\[(.*?)\]\s\[([A-Z ]{5})\](?:\s\[([^\]]*)\])?\s(.*)$/);
   if (m) {
-    const ts = m[1];
-    const status = m[2].trim();
-    const tag = m[3] || '';
-    const msg = m[4];
+    const sequence = m[1] || '';
+    const ts = m[2];
+    const status = m[3].trim();
+    const tag = m[4] || '';
+    const msg = m[5];
 
     let rowClass = '';
     if (status === 'OK') rowClass = 'status-ok';
@@ -1021,14 +1039,14 @@ function parseAndAddLine(line) {
     else if (status === 'DEBUG') rowClass = 'status-debug';
     else if (status === 'VERB') rowClass = 'status-verbose';
 
-    appendRow(ts, status, tag, msg, rowClass);
+    appendRow(sequence, ts, status, tag, msg, rowClass);
   } else {
-    appendRow('', '', '', line, 'meta');
+    appendRow('', '', '', '', line, 'meta');
   }
 }
 
 function addMetaLine(line) {
-  appendRow('', '', '', line, 'meta');
+  appendRow('', '', '', '', line, 'meta');
 }
 
 function clearLog() {

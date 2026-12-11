@@ -66,6 +66,7 @@ public:
     static const uint8_t MAX_TAG_LENGTH = 15;
 
     struct Event {
+        uint32_t sequence;
         unsigned long timestamp;
         time_t realTime;  // Real-time clock (Unix timestamp)
         Status status;
@@ -73,12 +74,12 @@ public:
         char tag[MAX_TAG_LENGTH + 1];
         char message[96]; // Fixed-size buffer avoids heap allocation from String
 
-        Event() : timestamp(0), realTime(0), status(Status::INFO), indent(0) {
+        Event() : sequence(0), timestamp(0), realTime(0), status(Status::INFO), indent(0) {
             tag[0] = '\0';
             message[0] = '\0';
         }
-        Event(unsigned long ts, time_t rt, const String& msg, Status st = Status::INFO, uint8_t ind = 0, const char* eventTag = "")
-            : timestamp(ts), realTime(rt), status(st), indent(ind) {
+        Event(unsigned long ts, time_t rt, const String& msg, Status st = Status::INFO, uint8_t ind = 0, const char* eventTag = "", uint32_t seq = 0)
+            : sequence(seq), timestamp(ts), realTime(rt), status(st), indent(ind) {
             strncpy(tag, eventTag == nullptr ? "" : eventTag, sizeof(tag) - 1);
             tag[sizeof(tag) - 1] = '\0';
             strncpy(message, msg.c_str(), sizeof(message) - 1);
@@ -129,6 +130,9 @@ public:
     // Number of events lost because the buffer was full or could not be allocated
     uint32_t getLostEventCount() const;
 
+    // Sequence number assigned to the most recently logged event
+    uint32_t getSequenceNumber() const;
+
     // Formatted output of an event
     String formatEvent(const Event& event) const;
 
@@ -162,6 +166,7 @@ private:
     size_t _head;
     size_t _count;
     uint32_t _lostEventCount;
+    uint32_t _sequenceNumber;
     bool _bufferAllocationErrorReported;
     uint8_t _enabledStatusMask;
     mutable portMUX_TYPE _bufferMux = portMUX_INITIALIZER_UNLOCKED;
